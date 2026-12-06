@@ -37,6 +37,7 @@ from app.services.agora_agent import AGENT_UID, forget_agent_id, get_agent_id, r
 from app.services.agora_token import build_agent_rtc_rtm_token, build_rtc_token, build_rtm_token
 
 router = APIRouter(prefix="/session")
+start_router = APIRouter()
 
 CANDIDATE_UID = 1001
 
@@ -61,8 +62,11 @@ async def get_quota_status(uid: str = Depends(verify_token)):
     """Returns the global monthly quota and limits."""
     return await get_global_quota_status(uid)
 
+from app.services.project_manager import PROJECTS, get_project_by_id
+from app.firestore_db import get_project_health_status, mark_project_unavailable, update_session_agora_project
+import httpx
 
-@router.post("/start", response_model=StartSessionResponse)
+@start_router.post(settings.agora_agent_start_path, response_model=StartSessionResponse)
 async def start_session(request: StartSessionRequest, uid: str = Depends(verify_token)):
     """Create a channel, generate tokens for the candidate and the agent, and start
     the Agora Conversational AI agent wired to our custom-LLM endpoint.
@@ -76,10 +80,10 @@ async def start_session(request: StartSessionRequest, uid: str = Depends(verify_
 
     channel_name = f"roundtable-{secrets.token_hex(16)}"
     
-    app_id = settings.agora_app_id
-    app_certificate = settings.agora_app_certificate
-    customer_id = settings.agora_customer_id
-    customer_secret = settings.agora_customer_secret
+    app_id = ""
+    app_certificate = ""
+    customer_id = ""
+    customer_secret = ""
 
     if request.access_mode == "USER_BYOK":
         creds = await get_agora_credentials(uid)
@@ -102,7 +106,48 @@ async def start_session(request: StartSessionRequest, uid: str = Depends(verify_
             mode=request.mode,
             target_skill=request.target_skill,
         )
+        
+        candidate_token = build_rtc_token(app_id, app_certificate, channel_name, CANDIDATE_UID)
+        agent_token = build_agent_rtc_rtm_token(app_id, app_certificate, channel_name, AGENT_UID, str(AGENT_UID))
+        rtm_token = build_rtm_token(app_id, app_certificate, str(CANDIDATE_UID))
+
+        bind_profile_to_channel(
+            channel_name, profile, mode=request.mode, target_skill=request.target_skill,
+        )
+
+        if request.mode == "focused":
+            stage = resolve_focused_stage(request.target_skill, profile)
+            if stage == InterviewStage.SYSTEM_DESIGN:
+                system_prompt = build_system_design_persona_prompt(profile, focus_topic=request.target_skill)
+            else:
+                system_prompt = build_technical_persona_prompt(profile, focus_topic=request.target_skill)
+        else:
+            system_prompt = build_technical_persona_prompt(profile)
+
+        try:
+            agent_response = await start_agent(
+                app_id=app_id,
+                customer_id=customer_id,
+                customer_secret=customer_secret,
+                channel_name=channel_name,
+                agent_token=agent_token,
+                candidate_uid=CANDIDATE_UID,
+                system_prompt=system_prompt,
+            )
+        except Exception as exc:
+            await mark_session_start_failed(channel_name)
+            raise HTTPException(status_code=502, detail="Failed to start session. Please try again.") from exc
+        
+        agent_id = agent_response.get("agent_id", "")
+        remember_agent_id(channel_name, agent_id)
+        await update_session_agent_id(channel_name, agent_id)
+        return StartSessionResponse(
+            app_id=app_id, channel_name=channel_name, candidate_uid=CANDIDATE_UID,
+            candidate_token=candidate_token, rtm_token=rtm_token, agent_id=agent_id,
+        )
+
     else:
+        # Managed mode with Multi-Project Failover
         await reserve_monthly_quota(
             uid,
             channel_name,
@@ -110,53 +155,88 @@ async def start_session(request: StartSessionRequest, uid: str = Depends(verify_
             mode=request.mode,
             target_skill=request.target_skill,
         )
-
-    candidate_token = build_rtc_token(app_id, app_certificate, channel_name, CANDIDATE_UID)
-    agent_token = build_agent_rtc_rtm_token(app_id, app_certificate, channel_name, AGENT_UID, str(AGENT_UID))
-    rtm_token = build_rtm_token(app_id, app_certificate, str(CANDIDATE_UID))
-
-    bind_profile_to_channel(
-        channel_name,
-        profile,
-        mode=request.mode,
-        target_skill=request.target_skill,
-    )
-
-    if request.mode == "focused":
-        stage = resolve_focused_stage(request.target_skill, profile)
-        if stage == InterviewStage.SYSTEM_DESIGN:
-            system_prompt = build_system_design_persona_prompt(profile, focus_topic=request.target_skill)
-        else:
-            system_prompt = build_technical_persona_prompt(profile, focus_topic=request.target_skill)
-    else:
-        system_prompt = build_technical_persona_prompt(profile)
-
-    try:
-        agent_response = await start_agent(
-            app_id=app_id,
-            customer_id=customer_id,
-            customer_secret=customer_secret,
-            channel_name=channel_name,
-            agent_token=agent_token,
-            candidate_uid=CANDIDATE_UID,
-            system_prompt=system_prompt,
+        
+        health_status = await get_project_health_status()
+        
+        bind_profile_to_channel(
+            channel_name, profile, mode=request.mode, target_skill=request.target_skill,
         )
-    except Exception as exc:
-        await mark_session_start_failed(channel_name)
-        raise HTTPException(status_code=502, detail="Failed to start session. Please try again.") from exc
+        if request.mode == "focused":
+            stage = resolve_focused_stage(request.target_skill, profile)
+            if stage == InterviewStage.SYSTEM_DESIGN:
+                system_prompt = build_system_design_persona_prompt(profile, focus_topic=request.target_skill)
+            else:
+                system_prompt = build_technical_persona_prompt(profile, focus_topic=request.target_skill)
+        else:
+            system_prompt = build_technical_persona_prompt(profile)
+            
+        success = False
+        agent_id = ""
+        candidate_token = ""
+        rtm_token = ""
+        
+        import time
+        for project in PROJECTS:
+            p_health = health_status.get(project.id, {})
+            if p_health.get("status") == "unavailable":
+                continue
 
-    agent_id = agent_response.get("agent_id", "")
-    remember_agent_id(channel_name, agent_id)
-    await update_session_agent_id(channel_name, agent_id)
+            app_id = project.agora_app_id
+            app_certificate = project.agora_app_certificate
+            customer_id = project.agora_customer_id
+            customer_secret = project.agora_customer_secret
+            
+            if project.groq_api_key:
+                set_channel_groq_key(channel_name, project.groq_api_key)
+            
+            candidate_token = build_rtc_token(app_id, app_certificate, channel_name, CANDIDATE_UID)
+            agent_token = build_agent_rtc_rtm_token(app_id, app_certificate, channel_name, AGENT_UID, str(AGENT_UID))
+            rtm_token = build_rtm_token(app_id, app_certificate, str(CANDIDATE_UID))
 
-    return StartSessionResponse(
-        app_id=app_id,
-        channel_name=channel_name,
-        candidate_uid=CANDIDATE_UID,
-        candidate_token=candidate_token,
-        rtm_token=rtm_token,
-        agent_id=agent_id,
-    )
+            try:
+                agent_response = await start_agent(
+                    app_id=app_id,
+                    customer_id=customer_id,
+                    customer_secret=customer_secret,
+                    channel_name=channel_name,
+                    agent_token=agent_token,
+                    candidate_uid=CANDIDATE_UID,
+                    system_prompt=system_prompt,
+                )
+                agent_id = agent_response.get("agent_id", "")
+                project_id_used = project.id
+                success = True
+                break
+            except Exception as exc:
+                # Any exception starting the agent (502, 401 Unauthorized, httpx.HTTPStatusError, etc.)
+                # marks the project unavailable permanently.
+                error_detail = str(exc)
+                try:
+                    import httpx
+                    if exc.__class__ is httpx.HTTPStatusError:
+                        error_detail = f"HTTP {exc.response.status_code}: {exc.response.text}"
+                except Exception:
+                    pass
+                
+                await mark_project_unavailable(project.id, f"Agent start failed: {error_detail}")
+                continue # Try next project
+
+        if not success:
+            await mark_session_start_failed(channel_name)
+            raise HTTPException(status_code=503, detail="Our interview capacity is currently exhausted, please switch to BYOK or try again later.")
+
+        remember_agent_id(channel_name, agent_id)
+        await update_session_agent_id(channel_name, agent_id)
+        await update_session_agora_project(channel_name, project_id_used)
+
+        return StartSessionResponse(
+            app_id=app_id,
+            channel_name=channel_name,
+            candidate_uid=CANDIDATE_UID,
+            candidate_token=candidate_token,
+            rtm_token=rtm_token,
+            agent_id=agent_id,
+        )
 
 
 @router.get("/{channel_name}/stage")
@@ -222,9 +302,31 @@ async def cancel_session(channel_name: str, uid: str = Depends(verify_token)):
     agent_id = get_agent_id(channel_name)
     if agent_id:
         creds = await get_agora_credentials(uid)
-        app_id = (creds.get("app_id") if creds else None) or settings.agora_app_id
-        customer_id = (creds.get("customer_id") if creds else None) or settings.agora_customer_id
-        customer_secret = (creds.get("customer_secret") if creds else None) or settings.agora_customer_secret
+        app_id = (creds.get("app_id") if creds else None) or ""
+        customer_id = (creds.get("customer_id") if creds else None) or ""
+        customer_secret = (creds.get("customer_secret") if creds else None) or ""
+        
+        from app.firestore_db import get_db
+        db = get_db()
+        if db:
+            doc = await asyncio.to_thread(lambda: db.collection("sessions").document(channel_name).get())
+            if doc.exists:
+                data = doc.to_dict() or {}
+                if data.get("quota_type") == "MANAGED":
+                    agora_project_id = data.get("agora_project_id")
+                    if agora_project_id:
+                        p = get_project_by_id(agora_project_id)
+                        if p:
+                            app_id = p.agora_app_id
+                            customer_id = p.agora_customer_id
+                            customer_secret = p.agora_customer_secret
+                    if not app_id:
+                        from app.services.project_manager import PROJECTS
+                        if PROJECTS:
+                            app_id = PROJECTS[0].agora_app_id
+                            customer_id = PROJECTS[0].agora_customer_id
+                            customer_secret = PROJECTS[0].agora_customer_secret
+
         try:
             await stop_agent(app_id, customer_id, customer_secret, agent_id)
         except Exception:

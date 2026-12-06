@@ -300,7 +300,20 @@ async def chat_completions(request: Request):
                 return
 
             client = get_http_client()
-            groq_key = ((get_channel_groq_key(channel) if channel else None) or settings.groq_api_key or "").strip()
+            
+            groq_key = ""
+            if channel:
+                groq_key = _groq_key_by_channel.get(channel, "")
+            
+            if not groq_key:
+                from app.services.project_manager import get_default_groq_key
+                groq_key = get_default_groq_key()
+            
+            if isinstance(groq_key, tuple):
+                groq_key = groq_key[0] if groq_key else ""
+                
+            groq_key = str(groq_key or "").strip()
+            
             if not groq_key:
                 logger.error("[%s] GROQ_API_KEY is missing on backend and channel", turn_id)
                 fallback = "Groq API Key is missing."

@@ -226,9 +226,9 @@ async def _resolve_transcript(channel: str, messages: list[dict]) -> list[dict]:
         from app.firestore_db import get_db, get_agora_credentials
         from app.config import settings
         db = get_db()
-        app_id = settings.agora_app_id
-        customer_id = settings.agora_customer_id
-        customer_secret = settings.agora_customer_secret
+        app_id = ""
+        customer_id = ""
+        customer_secret = ""
 
         if db:
             doc = db.collection("sessions").document(channel).get()
@@ -241,6 +241,21 @@ async def _resolve_transcript(channel: str, messages: list[dict]) -> list[dict]:
                         app_id = creds["app_id"]
                         customer_id = creds["customer_id"]
                         customer_secret = creds["customer_secret"]
+                elif data.get("quota_type") == "MANAGED":
+                    agora_project_id = data.get("agora_project_id")
+                    if agora_project_id:
+                        from app.services.project_manager import get_project_by_id
+                        p = get_project_by_id(agora_project_id)
+                        if p:
+                            app_id = p.agora_app_id
+                            customer_id = p.agora_customer_id
+                            customer_secret = p.agora_customer_secret
+                    if not app_id:
+                        from app.services.project_manager import PROJECTS
+                        if PROJECTS:
+                            app_id = PROJECTS[0].agora_app_id
+                            customer_id = PROJECTS[0].agora_customer_id
+                            customer_secret = PROJECTS[0].agora_customer_secret
 
         history = await fetch_agent_history(app_id, customer_id, customer_secret, agent_id)
     except Exception as exc:
@@ -399,7 +414,8 @@ async def _call_groq_for_report(
     target_skill: str | None = None,
     channel: str = "",
 ) -> InterviewReport:
-    api_key = (settings.groq_api_key or "").strip()
+    from app.services.project_manager import get_default_groq_key
+    api_key = get_default_groq_key()
     if channel:
         try:
             from app.firestore_db import get_db, get_agora_credentials

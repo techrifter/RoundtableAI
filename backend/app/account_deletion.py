@@ -41,9 +41,9 @@ async def _delete_account_data(uid: str) -> None:
             from app.config import settings
             from app.firestore_db import get_agora_credentials, get_db
             
-            app_id = settings.agora_app_id
-            customer_id = settings.agora_customer_id
-            customer_secret = settings.agora_customer_secret
+            app_id = ""
+            customer_id = ""
+            customer_secret = ""
 
             db = get_db()
             if db:
@@ -56,6 +56,21 @@ async def _delete_account_data(uid: str) -> None:
                             app_id = creds["app_id"]
                             customer_id = creds["customer_id"]
                             customer_secret = creds["customer_secret"]
+                    elif data.get("quota_type") == "MANAGED":
+                        agora_project_id = data.get("agora_project_id")
+                        if agora_project_id:
+                            from app.services.project_manager import get_project_by_id
+                            p = get_project_by_id(agora_project_id)
+                            if p:
+                                app_id = p.agora_app_id
+                                customer_id = p.agora_customer_id
+                                customer_secret = p.agora_customer_secret
+                        if not app_id:
+                            from app.services.project_manager import PROJECTS
+                            if PROJECTS:
+                                app_id = PROJECTS[0].agora_app_id
+                                customer_id = PROJECTS[0].agora_customer_id
+                                customer_secret = PROJECTS[0].agora_customer_secret
 
             await agora_agent.stop_agent(app_id, customer_id, customer_secret, agent_id)
 

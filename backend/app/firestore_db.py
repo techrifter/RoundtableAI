@@ -558,6 +558,19 @@ async def complete_account_deletion(uid: str) -> None:
         raise HTTPException(status_code=503, detail="Account deletion queue is unavailable.") from exc
 
 
+async def update_session_agora_project(channel_name: str, project_id: str) -> None:
+    db = get_db()
+    if db is None:
+        return
+    def _sync():
+        try:
+            db.collection("sessions").document(channel_name).set({
+                "agora_project_id": project_id
+            }, merge=True)
+        except Exception:
+            pass
+    await asyncio.to_thread(_sync)
+
 async def update_session_agent_id(channel_name: str, agent_id: str) -> None:
     """Persists the Agora agent ID so account deletion can stop an active agent."""
     db = get_db()
@@ -752,6 +765,38 @@ async def delete_agora_credentials(uid: str) -> None:
         db.collection("agora_credentials").document(uid).delete()
 
     await asyncio.to_thread(_sync_delete)
+
+# ---------------------------------------------------------------------------
+# Project Health Collection ('agora_projects_health')
+# ---------------------------------------------------------------------------
+
+async def get_project_health_status() -> dict[str, dict]:
+    db = get_db()
+    if not db:
+        return {}
+    def _sync():
+        try:
+            docs = db.collection("agora_projects_health").stream()
+            return {doc.id: doc.to_dict() or {} for doc in docs}
+        except Exception:
+            return {}
+    return await asyncio.to_thread(_sync)
+
+async def mark_project_unavailable(project_id: str, reason: str) -> None:
+    db = get_db()
+    if not db:
+        return
+
+    def _sync():
+        try:
+            db.collection("agora_projects_health").document(project_id).set({
+                "status": "unavailable",
+                "reason": reason,
+                "updated_at": firestore.SERVER_TIMESTAMP
+            }, merge=True)
+        except Exception as exc:
+            logger.exception("Failed to mark project %s unavailable", project_id)
+    await asyncio.to_thread(_sync)
 
 # ---------------------------------------------------------------------------
 # Profiles Collection ('profiles')
