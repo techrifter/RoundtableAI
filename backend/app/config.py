@@ -19,4 +19,11 @@ class Settings(BaseSettings):
     agora_projects_json: str = ""
     agora_agent_start_path: str = "/session/start"
 
+    # EmailJS Alert Settings for exhausted project notifications
+    emailjs_service_id: str = ""
+    emailjs_template_id: str = ""
+    emailjs_public_key: str = ""
+    emailjs_private_key: str = ""
+    emailjs_to_email: str = ""
+
 settings = Settings()
