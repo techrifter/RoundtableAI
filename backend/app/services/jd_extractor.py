@@ -34,7 +34,9 @@ async def extract_interview_profile(
     if not (jd_text or "").strip() and not (resume_text or "").strip():
         raise ValueError("Need at least a job description or a resume to build an interview profile.")
 
-    api_key = (groq_api_key or settings.groq_api_key or "").strip()
+    from app.services.project_manager import get_default_groq_key
+    api_key = (groq_api_key or get_default_groq_key()).strip()
+
     if not api_key:
         raise HTTPException(
             status_code=400,

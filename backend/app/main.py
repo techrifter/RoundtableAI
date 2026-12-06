@@ -8,7 +8,7 @@ from app.account_deletion import account_deletion_worker
 from app.api.jd import router as jd_router
 from app.api.legal import router as legal_router
 from app.api.llm import router as llm_router
-from app.api.session import router as session_router
+from app.api.session import router as session_router, start_router as session_start_router
 from app.api.user import router as user_router
 from app.api.settings import router as settings_router
 from app.auth import init_firebase
@@ -32,6 +32,7 @@ app = FastAPI(title="RoundtableAI Backend", lifespan=lifespan)
 
 app.include_router(llm_router)
 app.include_router(session_router)
+app.include_router(session_start_router)
 app.include_router(jd_router)
 app.include_router(user_router)
 app.include_router(legal_router)
