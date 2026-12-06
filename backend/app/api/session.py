@@ -174,11 +174,14 @@ async def start_session(request: StartSessionRequest, uid: str = Depends(verify_
         agent_id = ""
         candidate_token = ""
         rtm_token = ""
+        failed_reasons: list[str] = []
         
         import time
         for project in PROJECTS:
             p_health = health_status.get(project.id, {})
             if p_health.get("status") == "unavailable":
+                reason = p_health.get("reason", "Marked unavailable in health ledger")
+                failed_reasons.append(f"[{project.id}] {reason}")
                 continue
 
             app_id = project.agora_app_id
@@ -218,11 +221,16 @@ async def start_session(request: StartSessionRequest, uid: str = Depends(verify_
                 except Exception:
                     pass
                 
-                await mark_project_unavailable(project.id, f"Agent start failed: {error_detail}")
+                fail_msg = f"Agent start failed: {error_detail}"
+                failed_reasons.append(f"[{project.id}] {fail_msg}")
+                await mark_project_unavailable(project.id, fail_msg)
                 continue # Try next project
 
         if not success:
             await mark_session_start_failed(channel_name)
+            from app.services.email_service import send_exhaustion_alert_email
+            details_str = "\n".join(failed_reasons) if failed_reasons else "All projects unavailable."
+            asyncio.create_task(send_exhaustion_alert_email(details_str))
             raise HTTPException(status_code=503, detail="Our interview capacity is currently exhausted, please switch to BYOK or try again later.")
 
         remember_agent_id(channel_name, agent_id)

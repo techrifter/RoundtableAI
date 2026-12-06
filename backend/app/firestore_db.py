@@ -798,6 +798,29 @@ async def mark_project_unavailable(project_id: str, reason: str) -> None:
             logger.exception("Failed to mark project %s unavailable", project_id)
     await asyncio.to_thread(_sync)
 
+async def should_send_exhaustion_email(cooldown_seconds: int = 3600) -> bool:
+    """Atomically checks agora_projects_health/email_cooldown in Firestore to enforce a persistent 1-hour cooldown."""
+    db = get_db()
+    if db is None:
+        return True
+
+    def _sync_check() -> bool:
+        try:
+            doc_ref = db.collection("agora_projects_health").document("email_cooldown")
+            doc = doc_ref.get()
+            now = time.time()
+            if doc.exists:
+                last_sent = (doc.to_dict() or {}).get("last_sent_timestamp", 0)
+                if (now - last_sent) < cooldown_seconds:
+                    return False
+            doc_ref.set({"last_sent_timestamp": now}, merge=True)
+            return True
+        except Exception as exc:
+            logger.warning("Could not verify persistent email cooldown in Firestore: %s", exc)
+            return True
+
+    return await asyncio.to_thread(_sync_check)
+
 # ---------------------------------------------------------------------------
 # Profiles Collection ('profiles')
 # ---------------------------------------------------------------------------
